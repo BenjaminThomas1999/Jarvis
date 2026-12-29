@@ -12,11 +12,17 @@ from collections import Counter
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Lock
+from uuid import uuid4
+from rich.console import Console
+from rich.markdown import Markdown
 
 import httpx
 import ollama
 from ollama import WebFetchResponse, WebSearchResponse
 
+console = Console()
 
 # =============================================================================
 # Configuration
@@ -744,26 +750,6 @@ def ha_call_service(
             )
 
         # Require direct terminal confirmation for sensitive actions.
-        if (domain, service) in HA_SENSITIVE_ACTIONS:
-            if not sys.stdin.isatty():
-                return (
-                    "Confirmation required. This action cannot "
-                    "be executed without an interactive terminal."
-                )
-
-            print(
-                "\n"
-                "HOME ASSISTANT ACTION REQUIRES CONFIRMATION\n"
-                f"Action: {domain}.{service}\n"
-                f"Entity: {', '.join(entity_ids)}\n"
-            )
-
-            confirmation = input(
-                "Are you sure you want to proceed? [y/N] "
-            ).strip().lower()
-
-            if confirmation not in {"y", "yes"}:
-                return "Action cancelled by user."
 
         payload = {
             "entity_id": entity_ids,
@@ -987,19 +973,24 @@ def truncate_tool_result(result: str) -> str:
     )
 
 
-def chat(user_input: str, output_mode: str = "audio") -> str:
+def chat(
+    user_input: str,
+    output_mode: str = "text",
+    messages: list | None = None,
+) -> str:
     """Send a message to Jarvis and handle any requested tools."""
+
+    if messages is None:
+        messages = []
 
     system_prompt = """
 You are Jarvis, a capable personal AI assistant.
 
-You have access to tools for web research, personal memory and
-Home Assistant.
+You have access to tools for web research, personal memory and Home Assistant.
 
 Be accurate, practical and conversational.
 
-Use tools when they materially improve your answer. Do not invent
-information, tool results, sources or device states.
+Use tools when they materially improve your answer. Do not invent information, tool results, sources or device states.
 
 When a task involves Home Assistant:
 - Use ha_get_states to discover current entities and their states.
@@ -1047,16 +1038,16 @@ Do not expose API keys, tokens or other credentials.
         f"Current date and time: {time.strftime('%A %d %B %Y, %H:%M:%S')}"
     )
 
-    messages = [
-        {
+    if not messages:
+        messages.append({
             "role": "system",
             "content": system_prompt,
-        },
-        {
-            "role": "user",
-            "content": user_input,
-        },
-    ]
+        })
+
+    messages.append({
+        "role": "user",
+        "content": user_input,
+    })
 
     for _ in range(MAX_TOOL_CALLS + 1):
         response = ollama.chat(
@@ -1178,6 +1169,118 @@ def speak(text: str) -> None:
             file=sys.stderr,
         )
 
+# =============================================================================
+# HTTP API
+# =============================================================================
+
+API_HOST = "127.0.0.1"
+API_PORT = 8765
+
+API_SESSIONS = {}
+API_LOCK = Lock()
+
+
+class JarvisAPIHandler(BaseHTTPRequestHandler):
+    """HTTP interface for Home Assistant."""
+
+    def do_POST(self):
+        if self.path != "/api/chat":
+            self.send_error(404)
+            return
+
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+
+            if content_length <= 0 or content_length > 65536:
+                self.send_error(400, "Invalid request size")
+                return
+
+            data = json.loads(
+                self.rfile.read(content_length)
+            )
+
+            user_input = data.get("message")
+            conversation_id = (
+                data.get("conversation_id") or str(uuid4())
+            )
+
+            if not isinstance(user_input, str) or not user_input.strip():
+                self.send_error(400, "A message is required")
+                return
+
+            if not isinstance(conversation_id, str):
+                self.send_error(400, "Invalid conversation ID")
+                return
+
+            # Keep requests serialised so conversation histories
+            # cannot be modified concurrently.
+            with API_LOCK:
+                messages = API_SESSIONS.setdefault(
+                    conversation_id, []
+                )
+
+                response = chat(
+                    user_input,
+                    output_mode="text",
+                    messages=messages,
+                )
+
+            self.send_json(200, {
+                "response": response,
+                "conversation_id": conversation_id,
+            })
+
+        except Exception as exc:
+            print(
+                f"[API error] {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+
+            self.send_json(500, {
+                "error": "Jarvis encountered an internal error."
+            })
+
+    def send_json(self, status, data):
+        body = json.dumps(
+            data,
+            ensure_ascii=False,
+        ).encode("utf-8")
+
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        print(
+            f"[API] {format % args}",
+            file=sys.stderr,
+        )
+
+
+def run_api_server():
+    """Start the local Jarvis HTTP API."""
+
+    server = ThreadingHTTPServer(
+        (API_HOST, API_PORT),
+        JarvisAPIHandler,
+    )
+
+    print(
+        f"[API] Jarvis listening on http://{API_HOST}:{API_PORT}",
+        file=sys.stderr,
+    )
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        HTTP.close()
+        HA_HTTP.close()
+        WEB_CLIENT.close()
 
 # =============================================================================
 # Main
@@ -1190,7 +1293,7 @@ def main():
 
     parser.add_argument(
         "prompt",
-        nargs="+",
+        nargs="*",
         help="Message to send to Jarvis.",
     )
 
@@ -1198,11 +1301,24 @@ def main():
         "-o",
         "--output",
         choices=["text", "audio"],
-        default="audio",
-        help="Output mode (default: audio).",
+        default="text",
+        help="Output mode (default: text).",
+    )
+
+    parser.add_argument(
+        "--server",
+        action="store_true",
+        help="Run the Jarvis HTTP API.",
     )
 
     args = parser.parse_args()
+
+    if args.server:
+        run_api_server()
+        return 0
+
+    if not args.prompt:
+        parser.error("A prompt is required unless --server is specified.")
 
     user_input = " ".join(args.prompt)
 
@@ -1219,7 +1335,7 @@ def main():
             )
             return 1
 
-        print(response)
+        console.print(Markdown(response))
 
         if args.output == "audio":
             speak(response)

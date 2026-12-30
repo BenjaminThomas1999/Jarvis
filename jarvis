@@ -3,26 +3,24 @@
 import argparse
 import json
 import math
-import os
 import re
 import subprocess
 import sys
 import time
 from collections import Counter
 from html.parser import HTMLParser
-from pathlib import Path
-from urllib.parse import urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Lock
+from urllib.parse import urlparse
 from uuid import uuid4
-from rich.console import Console
-from rich.markdown import Markdown
 
 import httpx
 import ollama
 from ollama import WebFetchResponse, WebSearchResponse
+from rich.console import Console
+from rich.markdown import Markdown
 
-console = Console()
 
 # =============================================================================
 # Configuration
@@ -33,25 +31,20 @@ MODEL = "Jarvis"
 PROJECT_DIR = Path(__file__).resolve().parent
 MEMORY_DIR = Path.home() / "Notes" / "Memory"
 
-SPEAKING_PROMPT_FILE = PROJECT_DIR / "speaking_prompt.txt"
-MEMORY_PROMPT_FILE = PROJECT_DIR / "memory_search_prompt.txt"
-WEB_PROMPT_FILE = PROJECT_DIR / "web_search_prompt.txt"
+SPEAKING_PROMPT_FILE = PROJECT_DIR / "prompts" / "speaking_prompt.md"
+SYSTEM_PROMPT_FILE = PROJECT_DIR / "prompts" / "system_prompt.md"
+HA_PROMPT_FILE = PROJECT_DIR / "prompts" / "home_assistant_prompt.md"
+MEMORY_PROMPT_FILE = PROJECT_DIR / "prompts" / "memory_search_prompt.md"
+WEB_PROMPT_FILE = PROJECT_DIR / "prompts" / "web_search_prompt.md"
 
 VOICE_FILE = PROJECT_DIR / "jarvis_voice.wav"
 TTS_OUTPUT_FILE = Path("/tmp/jarvis-response.wav")
-
 TTS_MODEL = "ggml-org/Qwen3-TTS-12Hz-1.7B-Base-GGUF"
 
 SEARXNG_URL = "http://127.0.0.1:8080"
 
-# Ollama cloud API key used for web search and web fetching.
-# Retain your existing key here if you already hardcoded it.
-OLLAMA_API_KEY = "YOUR_OLLAMA_API_KEY"
-
 # Home Assistant
 HA_URL = "http://127.0.0.1:8123"
-
-# Paste your Home Assistant long-lived access token here.
 HA_TOKEN_FILE = PROJECT_DIR / "home_assistant_api_key.txt"
 HA_TOKEN = HA_TOKEN_FILE.read_text(encoding="utf-8").strip()
 
@@ -61,6 +54,20 @@ MAX_TOOL_CALLS = 15
 # Maximum characters returned by an individual tool.
 MAX_TOOL_RESULT_LENGTH = 8000
 
+# Verbosity level, configured by the CLI.
+VERBOSITY = 0
+
+# Rich terminal output.
+console = Console(
+    highlight=False,
+    soft_wrap=False,
+)
+
+
+def debug(message: str, level: int = 1) -> None:
+    """Print diagnostic output when verbosity permits."""
+    if VERBOSITY >= level:
+        print(message, file=sys.stderr)
 
 # =============================================================================
 # HTTP clients
@@ -71,12 +78,6 @@ HTTP = httpx.Client(
     follow_redirects=True,
 )
 
-WEB_CLIENT = ollama.Client(
-    host="https://ollama.com",
-    headers={
-        "Authorization": f"Bearer {OLLAMA_API_KEY}",
-    },
-)
 
 HA_HTTP = httpx.Client(
     base_url=HA_URL,
@@ -94,7 +95,10 @@ HA_HTTP = httpx.Client(
 
 def load_prompt(path: Path) -> str:
     if not path.exists():
-        print(f"[Warning] Prompt file not found: {path}", file=sys.stderr)
+        print(
+            f"[Warning] Prompt file not found: {path}",
+            file=sys.stderr,
+        )
         return ""
 
     return path.read_text(encoding="utf-8").strip()
@@ -106,8 +110,6 @@ def load_prompt(path: Path) -> str:
 
 def web_search(query: str) -> str:
     """Search the web using the local SearXNG instance."""
-
-    print(f"[Tool] web_search: {query}", file=sys.stderr)
 
     try:
         response = HTTP.get(
@@ -130,11 +132,6 @@ def web_search(query: str) -> str:
                 "content": result.get("content", ""),
             })
 
-        print(
-            f"[Tool result] web_search: {len(results)} results",
-            file=sys.stderr,
-        )
-
         return json.dumps(
             results,
             ensure_ascii=False,
@@ -143,8 +140,10 @@ def web_search(query: str) -> str:
 
     except Exception as exc:
         error = f"SearXNG search failed: {type(exc).__name__}: {exc}"
-        print(f"[Tool error] {error}", file=sys.stderr)
+        debug(f"[Tool error] {error}")
         return error
+
+
 # =============================================================================
 # Web fetching
 # =============================================================================
@@ -197,8 +196,13 @@ class TextExtractor(HTMLParser):
     def handle_endtag(self, tag):
         if self.skip_stack:
             if tag in self.skip_stack:
-                index = len(self.skip_stack) - 1 - self.skip_stack[::-1].index(tag)
+                index = (
+                    len(self.skip_stack)
+                    - 1
+                    - self.skip_stack[::-1].index(tag)
+                )
                 self.skip_stack = self.skip_stack[:index]
+
             return
 
         if tag in self.BLOCK_TAGS:
@@ -222,8 +226,6 @@ class TextExtractor(HTMLParser):
 
 def web_fetch(url: str) -> str:
     """Fetch a web page and extract readable text."""
-
-    print(f"[Tool] web_fetch: {url}", file=sys.stderr)
 
     parsed = urlparse(url)
 
@@ -257,11 +259,6 @@ def web_fetch(url: str) -> str:
         if not content:
             return f"No readable text extracted from {url}"
 
-        print(
-            f"[Tool result] web_fetch: {len(content)} characters",
-            file=sys.stderr,
-        )
-
         return (
             f"URL: {url}\n\n"
             f"{content[:MAX_TOOL_RESULT_LENGTH]}"
@@ -279,13 +276,13 @@ def web_fetch(url: str) -> str:
     except Exception as exc:
         return f"Error fetching {url}: {type(exc).__name__}: {exc}"
 
+
 # =============================================================================
 # Memory search
 # =============================================================================
 
 def tokenize(text: str) -> list[str]:
     return re.findall(r"\b[a-zA-Z0-9_'-]+\b", text.lower())
-
 
 def split_markdown_sections(path: Path, content: str) -> list[dict]:
     """Split a Markdown file into heading-based sections."""
@@ -307,6 +304,7 @@ def split_markdown_sections(path: Path, content: str) -> list[dict]:
 
             current_heading = heading.group(2).strip()
             current_lines = []
+
         else:
             current_lines.append(line)
 
@@ -322,8 +320,11 @@ def split_markdown_sections(path: Path, content: str) -> list[dict]:
         if section["content"]
     ]
 
-
-def bm25_search(query: str, sections: list[dict], limit: int = 5) -> list[dict]:
+def bm25_search(
+    query: str,
+    sections: list[dict],
+    limit: int = 5,
+) -> list[dict]:
     """Rank Markdown sections using a lightweight BM25 implementation."""
 
     query_tokens = tokenize(query)
@@ -406,8 +407,6 @@ def bm25_search(query: str, sections: list[dict], limit: int = 5) -> list[dict]:
 def memory_search(query: str) -> str:
     """Search Jarvis's personal Markdown memory database."""
 
-    print(f"[Tool] memory_search: {query}", file=sys.stderr)
-
     if not MEMORY_DIR.exists():
         return f"Memory directory does not exist: {MEMORY_DIR}"
 
@@ -419,6 +418,7 @@ def memory_search(query: str) -> str:
             sections.extend(
                 split_markdown_sections(path, content)
             )
+
         except (OSError, UnicodeDecodeError) as exc:
             print(
                 f"[Warning] Could not read {path}: {exc}",
@@ -440,11 +440,6 @@ def memory_search(query: str) -> str:
             f"{result['content'][:1800]}"
         )
 
-    print(
-        f"[Tool result] memory_search: {len(results)} sections",
-        file=sys.stderr,
-    )
-
     return "\n\n---\n\n".join(output)
 
 
@@ -457,7 +452,7 @@ def ha_request(method: str, endpoint: str, **kwargs):
 
     if not HA_TOKEN or HA_TOKEN.startswith("YOUR_"):
         raise RuntimeError(
-            "Home Assistant API token has not been configured in jarvis.py."
+            "Home Assistant API token has not been configured."
         )
 
     response = HA_HTTP.request(
@@ -482,11 +477,6 @@ def ha_get_states(domain: str = "") -> str:
     climate or media_player.
     """
 
-    print(
-        f"[Tool] ha_get_states: {domain or 'all entities'}",
-        file=sys.stderr,
-    )
-
     try:
         states = ha_request("GET", "/api/states")
 
@@ -510,8 +500,6 @@ def ha_get_states(domain: str = "") -> str:
                 "state": entity.get("state"),
             }
 
-            # Include useful attributes without returning every
-            # diagnostic attribute from every device.
             useful_attributes = [
                 "unit_of_measurement",
                 "device_class",
@@ -538,11 +526,6 @@ def ha_get_states(domain: str = "") -> str:
 
             output.append(item)
 
-        print(
-            f"[Tool result] ha_get_states: {len(output)} entities",
-            file=sys.stderr,
-        )
-
         return json.dumps(
             output,
             ensure_ascii=False,
@@ -555,8 +538,6 @@ def ha_get_states(domain: str = "") -> str:
 
 def ha_get_services() -> str:
     """Retrieve available Home Assistant services."""
-
-    print("[Tool] ha_get_services", file=sys.stderr)
 
     try:
         services = ha_request("GET", "/api/services")
@@ -580,9 +561,6 @@ def ha_get_services() -> str:
 
 
 # Services Jarvis is permitted to call.
-#
-# This is deliberately a restricted list rather than allowing arbitrary
-# Home Assistant services to be executed.
 HA_ALLOWED_SERVICES = {
     "light": {
         "turn_on",
@@ -664,14 +642,6 @@ HA_ALLOWED_SERVICES = {
 }
 
 
-# These actions always require confirmation in the terminal.
-HA_SENSITIVE_ACTIONS = {
-    ("lock", "unlock"),
-    ("alarm_control_panel", "alarm_disarm"),
-    ("cover", "open_cover"),
-}
-
-
 def ha_call_service(
     domain: str,
     service: str,
@@ -684,12 +654,6 @@ def ha_call_service(
     Entity IDs are checked against current Home Assistant states.
     Only explicitly permitted domains and services are accepted.
     """
-
-    print(
-        f"[Tool] ha_call_service: "
-        f"{domain}.{service} -> {entity_id}",
-        file=sys.stderr,
-    )
 
     if domain not in HA_ALLOWED_SERVICES:
         return f"Rejected: domain '{domain}' is not permitted."
@@ -733,6 +697,7 @@ def ha_call_service(
 
     try:
         current_states = ha_request("GET", "/api/states")
+
         available_entities = {
             item.get("entity_id")
             for item in current_states
@@ -748,8 +713,6 @@ def ha_call_service(
                 "Rejected: these entities do not exist: "
                 + ", ".join(missing)
             )
-
-        # Require direct terminal confirmation for sensitive actions.
 
         payload = {
             "entity_id": entity_ids,
@@ -907,9 +870,7 @@ TOOLS = [
             "description": (
                 "Control Home Assistant entities by calling a service. "
                 "Always retrieve current states first and use exact entity "
-                "IDs. Only permitted domains and services can be called. "
-                "For sensitive actions, the program will request direct "
-                "confirmation in the terminal."
+                "IDs. Only permitted domains and services can be called."
             ),
             "parameters": {
                 "type": "object",
@@ -948,7 +909,6 @@ TOOLS = [
 ]
 
 
-# Map tool names to their Python implementations.
 TOOL_FUNCTIONS = {
     "web_search": web_search,
     "web_fetch": web_fetch,
@@ -983,43 +943,13 @@ def chat(
     if messages is None:
         messages = []
 
-    system_prompt = """
-You are Jarvis, a capable personal AI assistant.
-
-You have access to tools for web research, personal memory and Home Assistant.
-
-Be accurate, practical and conversational.
-
-Use tools when they materially improve your answer. Do not invent information, tool results, sources or device states.
-
-When a task involves Home Assistant:
-- Use ha_get_states to discover current entities and their states.
-- Use friendly names and exact entity IDs from the returned data.
-- Never invent entity IDs.
-- Use ha_get_services if you need to discover available services.
-- Use ha_call_service to perform actions.
-- Verify the resulting state before reporting success.
-- Do not claim an action succeeded unless the tool confirms it.
-- If the intended device or action is ambiguous, ask the user.
-- Never use an unrelated entity simply because its name looks similar.
-- Do not call services outside the permitted list.
-
-For relative adjustments such as "a bit brighter", "slightly warmer"
-or "turn it down a little":
-- Inspect the current state first.
-- Calculate a sensible new value from the current state.
-- Respect the valid range of the relevant setting.
-- Explain the resulting setting when useful.
-
-For multiple devices, group entities where appropriate rather than
-making unnecessary individual calls.
-
-Do not expose API keys, tokens or other credentials.
-"""
-
-    # Load the web and memory instructions on every run.
+    system_prompt = load_prompt(SYSTEM_PROMPT_FILE)
+    home_assistant_prompt = load_prompt(HA_PROMPT_FILE)
     memory_prompt = load_prompt(MEMORY_PROMPT_FILE)
     web_prompt = load_prompt(WEB_PROMPT_FILE)
+
+    if home_assistant_prompt:
+        system_prompt += "\n\n" + home_assistant_prompt
 
     if memory_prompt:
         system_prompt += "\n\n" + memory_prompt
@@ -1069,15 +999,13 @@ Do not expose API keys, tokens or other credentials.
             name = function.name
             arguments = function.arguments or {}
 
-            print(
-                f"[Tool] {name}: {arguments}",
-                file=sys.stderr,
-            )
+            debug(f"[Tool] {name}: {arguments}")
 
             implementation = TOOL_FUNCTIONS.get(name)
 
             if implementation is None:
                 result = f"Error: Unknown tool '{name}'."
+
             else:
                 try:
                     result = implementation(**arguments)
@@ -1091,12 +1019,12 @@ Do not expose API keys, tokens or other credentials.
 
                 except Exception as exc:
                     result = f"Tool error: {exc}"
+                    debug(f"[Tool error] {name}: {exc}")
 
             result = truncate_tool_result(result)
 
-            print(
-                f"[Tool result] {name}: {len(result)} characters",
-                file=sys.stderr,
+            debug(
+                f"[Tool result] {name}: {len(result)} characters"
             )
 
             messages.append({
@@ -1144,7 +1072,7 @@ def speak(text: str) -> None:
         str(TTS_OUTPUT_FILE),
     ]
 
-    print("[TTS] Generating speech...", file=sys.stderr)
+    debug("[TTS] Generating speech...")
 
     try:
         subprocess.run(
@@ -1170,6 +1098,73 @@ def speak(text: str) -> None:
         )
 
 # =============================================================================
+# Interactive chat
+# =============================================================================
+
+def interactive_chat(
+    initial_prompt: str = "",
+    output_mode: str = "text",
+) -> int:
+    """Run an interactive conversation with persistent message history."""
+
+    messages = []
+
+    def send_message(user_input: str) -> None:
+        try:
+            with console.status(
+                "[cyan]Thinking...[/cyan]",
+                spinner="dots",
+                spinner_style="cyan",
+            ):
+                response = chat(
+                    user_input,
+                    output_mode=output_mode,
+                    messages=messages,
+                )
+
+            if not response.strip():
+                console.print("[red]Jarvis returned an empty response.[/red]")
+                return
+
+            console.print()
+            console.print(Markdown(response))
+            console.print()
+
+            if output_mode == "audio":
+                speak(response)
+
+        except Exception as exc:
+            console.print(
+                f"[red]Error: {type(exc).__name__}: {exc}[/red]"
+            )
+
+    try:
+        if initial_prompt:
+            send_message(initial_prompt)
+
+        while True:
+            user_input = console.input(
+                "[bold green]You[/bold green] > "
+            ).strip()
+
+            if not user_input:
+                continue
+
+            if user_input.lower() in {"/exit", "/quit", "exit", "quit"}:
+                break
+
+            if user_input.lower() == "/clear":
+                messages.clear()
+                console.print("[dim]Conversation history cleared.[/dim]")
+                continue
+
+            send_message(user_input)
+
+    except (KeyboardInterrupt, EOFError):
+        console.print("\n[dim]Leaving chat.[/dim]")
+
+    return 0
+# =============================================================================
 # HTTP API
 # =============================================================================
 
@@ -1189,7 +1184,9 @@ class JarvisAPIHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            content_length = int(self.headers.get("Content-Length", 0))
+            content_length = int(
+                self.headers.get("Content-Length", 0)
+            )
 
             if content_length <= 0 or content_length > 65536:
                 self.send_error(400, "Invalid request size")
@@ -1212,8 +1209,11 @@ class JarvisAPIHandler(BaseHTTPRequestHandler):
                 self.send_error(400, "Invalid conversation ID")
                 return
 
-            # Keep requests serialised so conversation histories
-            # cannot be modified concurrently.
+            debug(
+                f"[API] Conversation {conversation_id}: {user_input}",
+                level=2,
+            )
+
             with API_LOCK:
                 messages = API_SESSIONS.setdefault(
                     conversation_id, []
@@ -1247,16 +1247,19 @@ class JarvisAPIHandler(BaseHTTPRequestHandler):
         ).encode("utf-8")
 
         self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header(
+            "Content-Type",
+            "application/json; charset=utf-8",
+        )
+        self.send_header(
+            "Content-Length",
+            str(len(body)),
+        )
         self.end_headers()
         self.wfile.write(body)
 
     def log_message(self, format, *args):
-        print(
-            f"[API] {format % args}",
-            file=sys.stderr,
-        )
+        debug(f"[API] {format % args}", level=2)
 
 
 def run_api_server():
@@ -1274,19 +1277,24 @@ def run_api_server():
 
     try:
         server.serve_forever()
+
     except KeyboardInterrupt:
         pass
+
     finally:
         server.server_close()
         HTTP.close()
         HA_HTTP.close()
         WEB_CLIENT.close()
 
+
 # =============================================================================
 # Main
 # =============================================================================
 
 def main():
+    global VERBOSITY
+
     parser = argparse.ArgumentParser(
         description="Jarvis personal AI assistant"
     )
@@ -1306,19 +1314,44 @@ def main():
     )
 
     parser.add_argument(
+        "-v",
+        "--verbose",
+        action="count",
+        default=0,
+        help="Increase output verbosity (-v, -vv).",
+    )
+
+    parser.add_argument(
         "--server",
         action="store_true",
         help="Run the Jarvis HTTP API.",
     )
 
+    parser.add_argument(
+        "-c",
+        "--chat",
+        action="store_true",
+        help="Start an interactive conversation.",
+    )
+
     args = parser.parse_args()
+
+    VERBOSITY = args.verbose
+
+    if args.chat:
+        return interactive_chat(
+            initial_prompt=" ".join(args.prompt),
+            output_mode=args.output,
+    )
 
     if args.server:
         run_api_server()
         return 0
 
     if not args.prompt:
-        parser.error("A prompt is required unless --server is specified.")
+        parser.error(
+            "A prompt is required unless --server is specified."
+        )
 
     user_input = " ".join(args.prompt)
 
@@ -1335,6 +1368,7 @@ def main():
             )
             return 1
 
+        # Render Markdown in the terminal.
         console.print(Markdown(response))
 
         if args.output == "audio":
@@ -1356,6 +1390,7 @@ def main():
     finally:
         HTTP.close()
         HA_HTTP.close()
+        WEB_CLIENT.close()
 
 
 if __name__ == "__main__":

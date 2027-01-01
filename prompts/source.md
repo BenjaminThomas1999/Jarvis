@@ -1,0 +1,1 @@
+Use source_read to diagnose a denied action, missing tool, or question about Jarvis. List with no arguments, search by query, then read a specific path around the matching line. Report file and line with the smallest relevant change. Distinguish local policy from service or model errors. Never work around permissions or claim code was edited.

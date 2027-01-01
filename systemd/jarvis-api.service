@@ -1,0 +1,12 @@
+[Unit]
+Description=Jarvis local Home Assistant bridge
+
+[Service]
+WorkingDirectory=%h/.local/share/jarvis
+ExecStart=%h/.local/share/jarvis/jarvis-server
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=default.target

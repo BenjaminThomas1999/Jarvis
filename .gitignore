@@ -1,1 +1,8 @@
-/home_assistant_api_key.txt
+.venv/
+__pycache__/
+*.pyc
+home_assistant_api_key.txt
+jarvis_voice.wav
+.env
+.ruff_cache/
+*.fit

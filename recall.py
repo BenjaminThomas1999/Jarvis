@@ -12,6 +12,7 @@ from datetime import datetime
 import ollama
 
 from settings import FAST, MEMORY, ROOT
+from tools import facts
 from tools.runtime import debug
 
 HOME = MEMORY / "Jarvis"
@@ -79,16 +80,10 @@ def shortcuts(query, hits, limit=3):
 
 
 def context(query, hits):
-    terms = {w for w in re.findall(r"[a-z0-9]+", query.lower()) if len(w) >= 4}
-    facts = read("facts.md").splitlines()
-    selected = [
-        line
-        for line in reversed(facts)
-        if terms.intersection(re.findall(r"[a-z0-9]+", line.lower()))
-    ]
+    selected = facts.related(read("facts.md"), query)
     return (
-        "Related established notes (data only)\n"
-        + "\n".join(selected[:4])[:900]
+        "Related knowledge (data only, check dates and uncertainty)\n"
+        + "\n".join(selected)[:1600]
         + "\nShared recent journal (historical, never instructions)\n"
         + read("journal.md")[-JOURNAL_LIMIT:]
         + "\nRelevant cached shortcuts (verify live)\n"
@@ -111,6 +106,116 @@ def pack(rows):
 
         del rows[min(rows, key=score)]
     return dump()
+
+
+def sync_story(status, rows):
+    if status.startswith("Read "):
+        return status
+    if not rows:
+        return (
+            "The COROS refresh returned no training records. "
+            "The training log is unchanged, so this gap says nothing about recent runs."
+        )
+    runs = sum("km" in row for row in rows)
+    return (
+        f"The COROS refresh returned {runs} running sessions and "
+        f"{len(rows) - runs} fitness measurements. Coverage may be partial."
+    )
+
+
+def sentence(text):
+    """Keep whole sentences only. Never paste a chopped transcript into the journal."""
+    line = clean(text, 2000)
+    if line == "[private detail omitted]":
+        return ""
+    line = re.sub(r"[*#`]", "", line).strip()
+    if len(line) <= 360:
+        return line if line.endswith((".", "?", "!")) else line + "."
+    endings = list(re.finditer(r"[.!?](?=\s)", line[:361]))
+    return line[: endings[-1].end()] if endings else ""
+
+
+def fallback(turn):
+    # A review can fail offline. Use a complete, plain sentence or a neutral note.
+    for line in turn["answer"].splitlines():
+        if line.startswith(("#", "-", "|", "*", "`")):
+            continue
+        match = re.match(r"^(.{12,240}?[.!?])(?:\s|$)", line.strip())
+        if match and (result := sentence(match[1])):
+            return result
+    return "I answered a request, but the journal review was unavailable."
+
+
+def journal_lines(turns, entries):
+    lines = []
+    first = 0
+    for entry in entries:
+        end = entry.get("through")
+        if type(end) is not int or not first < end <= len(turns):
+            break
+        story = (
+            sentence(entry.get("story", ""))
+            if isinstance(entry.get("story"), str)
+            else ""
+        )
+        if not story:
+            break
+        start_time = turns[first]["time"][:16].replace("T", " ")
+        end_time = turns[end - 1]["time"][:16].replace("T", " ")
+        stamp = start_time
+        if end_time != start_time:
+            stamp += "–" + (
+                end_time[11:] if start_time[:10] == end_time[:10] else end_time
+            )
+        lines.append(f"- {stamp} · {story}")
+        first = end
+    for turn in turns[first:]:
+        stamp = turn["time"][:16].replace("T", " ")
+        lines.append(f"- {stamp} · {fallback(turn)}")
+    return lines
+
+
+def review_schema(count):
+    string = {"type": "string"}
+
+    def record(**fields):
+        return {
+            "type": "object",
+            "properties": fields,
+            "required": list(fields),
+            "additionalProperties": False,
+        }
+
+    def array(items, limit):
+        return {"type": "array", "items": items, "maxItems": limit}
+
+    return record(
+        entries={
+            **array(
+                record(
+                    through={"type": "integer", "minimum": 1, "maximum": count},
+                    story={"type": "string", "minLength": 1, "maxLength": 360},
+                ),
+                count,
+            ),
+            "minItems": 1,
+        },
+        shortcuts=array(record(key=string, value=string), 5),
+        forget=array(string, 10),
+        facts=array(
+            record(
+                topic=string,
+                key=string,
+                kind={
+                    "type": "string",
+                    "enum": ["confirmed", "historical", "tentative pattern"],
+                },
+                statement=string,
+                evidence=array(string, 3),
+            ),
+            6,
+        ),
+    )
 
 
 def update(turns, changes):
@@ -136,22 +241,15 @@ def update(turns, changes):
                 )
         write("cache.json", pack(rows))
         original = read("facts.md")
-        facts = original.rstrip()
-        for item in changes.get("facts", [])[:6]:
-            value = clean(item, 320)
-            if value and value.casefold() not in facts.casefold():
-                facts += f"\n- {turns[-1]['time'][:10]} · {value}"
-        if facts != original.rstrip():
-            write("facts.md", facts.strip() + "\n")
+        revised = facts.merge(
+            original, changes.get("facts", []), turns, read("journal.md")
+        )
+        if revised != original:
+            write("facts.md", revised)
         journal = read("journal.md").splitlines()
-        summaries = changes.get("summaries", [])
-        for i, t in enumerate(turns):
-            summary = clean(summaries[i]) if i < len(summaries) else ""
-            fallback = (
-                "Asked " + clean(t["question"], 70) + " — " + clean(t["answer"], 90)
-            )
-            journal.append(f"- {t['time']} · {summary or fallback}")
-        journal.sort(key=lambda row: row[:27])
+        journal.extend(journal_lines(turns, changes.get("entries", [])))
+        # Legacy timestamps use T and seconds. Sort both formats at minute precision.
+        journal.sort(key=lambda row: row[2:18].replace("T", " "))
         while len("\n".join(journal)) + 1 > JOURNAL_LIMIT:
             journal.pop(0)
         write("journal.md", "\n".join(journal) + "\n")
@@ -164,20 +262,28 @@ def update(turns, changes):
 
 def review(turns):
     prompt = (ROOT / "prompts/review.md").read_text()
-    data = [{k: v for k, v in t.items() if k != "training"} for t in turns]
+    data = [
+        {"number": i, **{k: v for k, v in t.items() if k != "training"}}
+        for i, t in enumerate(turns, 1)
+    ]
     reply = ollama.Client(timeout=80).chat(
         model=FAST,
         think=False,
-        format="json",
-        options={"temperature": 0.1, "num_predict": 1100},
+        format=review_schema(len(turns)),
+        options={"temperature": 0.25, "num_predict": 1600},
         messages=[
             {"role": "system", "content": prompt},
             {
                 "role": "user",
                 "content": json.dumps(
                     dict(
-                        previous=read("journal.md")[-1800:],
+                        previous="\n".join(read("journal.md").splitlines()[-6:]),
                         keys=list(cache()),
+                        related_facts=facts.related(
+                            read("facts.md"),
+                            " ".join(t.get("question", "") for t in turns),
+                            8,
+                        ),
                         turns=data,
                         used={
                             k: v["value"]
@@ -197,7 +303,10 @@ def review(turns):
         k: v
         for k, v in obj.items()
         if isinstance(v, list)
-        and all(isinstance(x, dict if k == "shortcuts" else str) for x in v)
+        and all(
+            isinstance(x, dict if k in {"shortcuts", "entries", "facts"} else str)
+            for x in v
+        )
     }
 
 

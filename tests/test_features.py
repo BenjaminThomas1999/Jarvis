@@ -47,9 +47,23 @@ class Notebook(unittest.TestCase):
         text = recall.context("downstairs lights", hits)
         self.assertIn("light.hall", text)
         self.assertEqual(recall.cache()["downstairs lights"]["uses"], 0)
-        recall.update([turn(hits=hits)], {"facts": ["Hall mapping established"]})
+        statement = "Our hallway has a Zigbee light."
+        recall.update(
+            [turn(hits=hits, question=statement)],
+            {
+                "facts": [
+                    dict(
+                        topic="Lighting",
+                        key="Hall",
+                        kind="confirmed",
+                        statement=statement,
+                        evidence=[statement],
+                    )
+                ]
+            },
+        )
         self.assertEqual(recall.cache()["downstairs lights"]["uses"], 1)
-        self.assertIn("Hall mapping", recall.read("facts.md"))
+        self.assertIn(statement, recall.read("facts.md"))
         self.assertLessEqual(len(recall.read("journal.md")), 3600)
         data = recall.pack(
             {str(i): dict(value="£" * 400, uses=i, last=1) for i in range(100)}

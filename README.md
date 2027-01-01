@@ -43,18 +43,72 @@ Each turn starts on Fast unless you use --smart. Fast can request escalation aft
 
 Text is the default. Rich renders Markdown. In chat use /clear to clear conversational context, /exit or Ctrl+D to finish. Completed turns still enter the journal on exit. Use -o audio for the existing llama-tts and pw-play path. With -v Jarvis enables thinking and prints Ollama's optional thinking stream, tool names and model choices to stderr. This changes latency. -vv adds diagnostic counts. Keep verbose logs private. The HTTP response and saved dialogue omit the separate thinking field.
 
+## File changes from the terminal
+
+Start `jarvis -c` in the project directory. Ask for a complete replacement in one fenced
+code block. If the last answer contains exactly one complete top-level block, type
+`/replace src/main.rs` at the chat prompt. Paths are relative to the starting directory.
+The command reads the target and previews the block directly, without another model call.
+It refuses ambiguous, unclosed or diff blocks. Check for omissions and placeholders.
+
+You can also ask in plain language. The model can request a whole-file replacement,
+one exact text substitution or a new file. All three share the same Python approval step.
+
+- Install Neovim (`nvim` on PATH). Review opens in the same Linux terminal with the
+  current file on the left and the proposal on the right. Use `]c` and `[c` to move
+  between changes. Press `gt` to switch to the full Git-style unified diff and back.
+  Both views include your existing uncommitted work as the baseline.
+- Press `q` to return to Jarvis or `Q` to reject immediately. Closing the viewer alone
+  never approves a change. Review uses clean, read-only Neovim buffers backed by
+  anonymous Linux memory files via `/proc/self/fd`. No personal plugins or modelines
+  run. A missing editor or failed launch cancels the change.
+- Type exactly `yes` at the dedicated terminal prompt for that change. A chat message,
+  piped data or HTTP field cannot approve a write. A refusal blocks further edits that turn.
+- Jarvis rechecks the original file before replacement. It refuses empty results,
+  symlinks, hard-linked targets, paths outside the workspace and edits to the memory tree.
+  The limit is 1 MiB per UTF-8 file. There is no file deletion, recursive write or shell tool.
+- An approved replacement can still remove content. Commit a checkpoint or back up
+  untracked files first. Check `git diff -- src/main.rs` and use `git restore -p -- src/main.rs`
+  to undo selected unstaged changes. Jarvis never commits for you. Replacement
+  preserves ordinary mode bits but may change ownership, ACLs or extended attributes.
+
+Assist workers have no workspace. The dispatcher rejects workspace calls even if a model
+requests them. Source inspection remains read-only. This protects workspace edits at the
+tool boundary. Jarvis still maintains its own shared memory and COROS credentials.
+Check separately what your Home Assistant scripts and automations can do on the host.
+
 ## Shared memory
 
 The default root is ~/Notes/Memory. Set JARVIS_MEMORY to override it for testing. The supplied Ben and Ella folders stay read only to Jarvis. All writes go into Jarvis/ below the root. Existing empty Markdown placeholders need no migration. The old cache.md is ignored.
 
 | File | Purpose | Budget |
 | --- | --- | --- |
-| journal.md | One dated summary per answered turn, injected every turn | 3,600 characters including timestamps, oldest lines dropped |
+| journal.md | Dated narrative entries grouping related turns, injected every turn | 3,600 characters including timestamps, oldest lines dropped |
 | cache.json | Reusable mappings and procedures proposed, corrected or retired by Fast | 64 records and 32 KiB, at most three matches in context |
 | facts.md | Durable shared notes and explicitly qualified recurring patterns | Searchable Markdown plus up to four related lines |
 | training.md | Generated running and fitness table | Up to a year queried by default, older saved rows retained |
 
-The journal typically costs around 900–1,300 English tokens, depending on the text. Cache hits mean a shortcut was supplied to the model once during a turn. Internal reliance cannot be observed. Python increments uses at review time and favours frequently used, recently accessed entries. Cached IDs are candidates for live verification. The review prompt asks for three distinct observation days before recording a tentative pattern. This is a model instruction, not a statistical guarantee. Review or correct facts.md directly as needed. Keep hand-written training notes in separate files.
+The journal typically costs around 900–1,300 English tokens, depending on the text. Cache hits mean a shortcut was supplied to the model once during a turn. Internal reliance cannot be observed. Python increments uses at review time and favours frequently used, recently accessed entries. Cached IDs are candidates for live verification. Keep hand-written training notes in separate files.
+
+### Long-term facts
+
+The reviewer normally emits no facts. It proposes named properties within topics in
+`Jarvis/facts.md`. For example, a primary photo library belongs under photo storage.
+A possible future disk purchase, an unsuccessful sync or a light being switched off
+belongs in the journal. A reusable light grouping belongs in the cache.
+
+Python checks for a supporting excerpt from a user message and filters common guesses,
+changed quantities and dropped negations. A match cannot prove the interpretation is
+correct. The recorded time is when the user made the statement. Older information is
+marked historical. A tentative pattern requires excerpts from three distinct journal
+dates. Review uses the last six entries, so infrequent patterns can be missed.
+
+A correction with the same topic and key updates that entry. The reviewer sees relevant
+prior keys. Different phrasing can still produce duplicates. New managed sections have a
+`<!-- jarvis:topic -->` marker. Existing free-form notes stay searchable through
+`memory_search` and are left outside automatic updates. Only managed rows are
+automatically surfaced as related facts. Keep manual entries in separate sections.
+No migration or model rebuild is required.
 
 The CLI prints and flushes its answer before calling Fast for memory review, then returns control to the shell. Chat buffers completed turns until exit. HTTP reviews start after 15 minutes of inactivity per conversation, in a separate process. Idle time causes no other model activity. Pending turns are in RAM and can be lost on restart or a crash. Review processes use short batches and locked atomic file replacements. A failed review falls back to brief excerpts. Shared memory is visible to both interfaces and household users. Keep sensitive requests out of the journal by avoiding secrets in questions.
 

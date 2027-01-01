@@ -1,0 +1,29 @@
+[Unit]
+Description=Jarvis incoming WhatsApp messages
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=jarvis-wa
+Group=jarvis-wa
+ExecStart=/usr/local/libexec/jarvis-whatsapp receive
+Restart=on-failure
+RestartPreventExitStatus=78
+RestartSec=20s
+UMask=0077
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/jarvis-whatsapp/private /var/lib/jarvis-whatsapp/inbox
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

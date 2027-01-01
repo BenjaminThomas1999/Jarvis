@@ -19,7 +19,7 @@ import cli
 import recall
 import server
 from tools import facts, memory
-from tools.workspace import Workspace, last_block
+from tools.workspace import Workspace, last_block, replacement_hint
 
 
 def message(text):
@@ -51,6 +51,30 @@ class Replacements(unittest.TestCase):
             self.assertIsNone(last_block([message(content)]))
         self.assertIsNone(last_block([{"role": "user", "content": BLOCK}]))
 
+    def test_replacement_hint(self):
+        labelled = "Replacement file: `main.rs`\n" + BLOCK
+        self.assertEqual(replacement_hint("show me", [message(labelled)]), "main.rs")
+        self.assertEqual(
+            replacement_hint("rewrite it", [message(BLOCK)]), "<relative/path>"
+        )
+        self.assertEqual(
+            replacement_hint(
+                "go ahead", [message(labelled.replace("main.rs", "../other"))]
+            ),
+            "<relative/path>",
+        )
+        for reply in (
+            BLOCK + BLOCK,
+            BLOCK.replace("rust", "diff"),
+            "```rust\npartial",
+            "```bash\nls -la\n```",
+            "No changes.",
+            "Try /replace main.rs\n" + BLOCK,
+            BLOCK + "Try /replace main.rs\n",
+            "Here is a replacement snippet.\n" + BLOCK,
+        ):
+            self.assertIsNone(replacement_hint("show me", [message(reply)]))
+
     def test_direct_command(self):
         def reply(*args, **kw):
             kw["messages"].append(message(BLOCK))
@@ -58,7 +82,7 @@ class Replacements(unittest.TestCase):
 
         with (
             patch.object(cli, "chat", side_effect=reply) as model,
-            patch.object(cli.console, "print"),
+            patch.object(cli.console, "print") as display,
             patch.object(
                 cli.console, "input", side_effect=["/replace main.rs", "/exit"]
             ),
@@ -67,6 +91,13 @@ class Replacements(unittest.TestCase):
         ):
             cli.interactive_chat("rewrite")
         model.assert_called_once()
+        hints = [
+            str(c.args[0])
+            for c in display.call_args_list
+            if c.args and "/replace " in str(c.args[0])
+        ]
+        self.assertEqual(len(hints), 1)
+        self.assertIn("/replace <relative/path>", hints[0])
         ask.assert_called_once()
         self.assertIn("-repeat", ask.call_args.args[1])
         self.assertIn("+fn main()", ask.call_args.args[1])

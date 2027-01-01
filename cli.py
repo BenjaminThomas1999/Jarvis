@@ -66,7 +66,7 @@ def speak(text: str) -> None:
 def interactive_chat(
     initial_prompt: str = "", output_mode: str = "text", smart=False, attachments=None
 ) -> int:
-    from tools.workspace import Workspace
+    from tools.workspace import Workspace, replacement_hint
 
     notes = []
     messages = []
@@ -93,6 +93,12 @@ def interactive_chat(
             console.print()
             console.print(Markdown(response))
             console.print()
+            if target := replacement_hint(user_input, messages):
+                console.print(
+                    f"Review in Neovim before applying: /replace {target}",
+                    style="cyan", markup=False, emoji=False,
+                )
+                console.print()
             if output_mode == "audio":
                 speak(response)
         except Exception as exc:
@@ -170,6 +176,7 @@ def main() -> int:
     )
     parser.add_argument("--smart", action="store_true", help="Start with Qwen")
     commands = parser.add_mutually_exclusive_group()
+    commands.add_argument("--whatsapp", action="store_true", help="Private read-only local WhatsApp session")
     commands.add_argument(
         "--coros-login", action="store_true", help="Authorise COROS in your browser"
     )
@@ -183,10 +190,16 @@ def main() -> int:
     )
     args = parser.parse_args()
     set_verbosity(args.verbose)
+    if args.whatsapp and (args.file or args.output != "text"):
+        parser.error("WhatsApp mode accepts text questions only.")
     if args.file and (args.coros_login or args.coros_sync or args.import_fit):
         parser.error("Use attachments with a prompt or --chat.")
 
     try:
+        if args.whatsapp:
+            from tools.whatsapp import run
+
+            return run(console, " ".join(args.prompt), args.chat, args.smart)
         if args.coros_login:
             from tools.coros_auth import authorise
 

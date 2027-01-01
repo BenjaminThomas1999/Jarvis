@@ -13,7 +13,7 @@ import termios
 from contextlib import ExitStack
 from pathlib import Path
 
-from settings import MEMORY
+from settings import MEMORY, ROOT
 
 from . import tool
 
@@ -121,6 +121,37 @@ def last_block(messages):
     return text[start.end() + 1 : end.start()]
 
 
+def replacement_hint(question, messages):
+    """Suggest the shortcut only when the last reply looks like a whole file."""
+    block = last_block(messages)
+    if not block or not block.strip():
+        return None
+    reply = messages[-1]["content"]
+    intro, _, outro = re.split(r"(?m)^(?:`{3,}|~{3,})", reply, maxsplit=2)
+    if "/replace " in intro or "/replace " in outro:
+        return None
+    label = re.search(r"(?im)^replacement file: *`([^`\r\n]+)` *\r?$", intro)
+    if not label and re.search(
+        r"(?i)\b(snippet|example|fragment|excerpt|only the changed lines)\b", intro
+    ):
+        return None
+    if not label and not re.search(
+        r"(?i)\b(?:replacement|rewrite|rewritten|(?:full|whole|complete|entire) "
+        r"(?:updated |revised |new )?(?:file|version|script|source|code|contents))\b",
+        question + "\n" + intro,
+    ):
+        return None
+    if label:
+        path = label[1].strip()
+        try:
+            target = Workspace().resolve(path)
+            if target.is_file() and not target.is_relative_to(MEMORY.resolve()):
+                return path
+        except (OSError, ValueError):
+            pass
+    return "<relative/path>"
+
+
 def review_in_nvim(path, diff, before, after):
     """Show snapshots in this terminal. Never give Neovim the real file as a buffer."""
     with ExitStack() as stack:
@@ -135,8 +166,21 @@ def review_in_nvim(path, diff, before, after):
             stream.seek(0)
             fds.append(stream.fileno())
 
-        left, right, unified = (f"/proc/self/fd/{fd}" for fd in fds)
-        # Only fixed commands and integer descriptors enter Ex. The path is display data.
+        # q records a successful review. A normal editor exit alone cannot approve.
+        done = stack.enter_context(os.fdopen(os.memfd_create("review"), "w+b"))
+        plugin = (
+            Path(
+                os.getenv(
+                    "JARVIS_CODEDIFF", "~/.local/share/jarvis-plugins/codediff.nvim"
+                )
+            )
+            .expanduser()
+            .resolve()
+        )
+        if not (plugin / "plugin/codediff.lua").is_file():
+            raise FileNotFoundError(
+                f"Install CodeDiff with scripts/install-codediff.sh ({plugin})"
+            )
         args = [
             "nvim",
             "--clean",
@@ -145,39 +189,30 @@ def review_in_nvim(path, diff, before, after):
             "NONE",
             "-M",
             "-R",
-            "-d",
-            "-O",
             "--cmd",
             "set nomodeline noexrc",
             "-c",
-            "set number nowrap laststatus=2 showtabline=2",
-            "-c",
-            "wincmd h | let &l:statusline=' BEFORE  %l/%L' | wincmd l | let &l:statusline=' PROPOSED  %l/%L' | wincmd h",
-            "-c",
-            f"tabedit {unified}",
-            "-c",
-            "diffoff | setlocal filetype=diff nowrap | let &l:statusline=' UNIFIED DIFF  %l/%L' | tabfirst",
-            "-c",
-            "let &tabline=' Jarvis  %{$JARVIS_REVIEW_PATH} %= gt: switch view   q: return   Q: reject '",
-            "-c",
-            "nnoremap <silent> q :qa!<CR>",
-            "-c",
-            "nnoremap <silent> Q :cq<CR>",
-            "--",
-            left,
-            right,
+            "lua dofile(vim.env.JARVIS_REVIEW_LUA)",
         ]
-        # Explicit descriptors also support piped chat, which reopens /dev/tty.
+        env = {
+            **os.environ,
+            "JARVIS_CODEDIFF": str(plugin),
+            "VSCODE_DIFF_NO_AUTO_INSTALL": "1",
+            "JARVIS_REVIEW_LUA": str(ROOT / "review/codediff.lua"),
+            "JARVIS_REVIEW_PATH": visible(str(path)),
+            "JARVIS_REVIEW_INPUTS": " ".join(f"/proc/self/fd/{fd}" for fd in fds),
+            "JARVIS_REVIEW_DONE": f"/proc/self/fd/{done.fileno()}",
+        }
         result = subprocess.run(
             args,
-            pass_fds=fds,
-            check=False,  # :cq is an intentional rejection.
+            pass_fds=(*fds, done.fileno()),
+            check=False,
             stdin=sys.stdin,
             stdout=sys.stderr,
             stderr=sys.stderr,
-            env={**os.environ, "JARVIS_REVIEW_PATH": visible(str(path))},
+            env=env,
         )
-        return result.returncode == 0
+        return result.returncode == 0 and done.read() == b"reviewed\n"
 
 
 def approve(path, diff, status, before, after):
@@ -252,6 +287,8 @@ class Workspace:
             or any(not c.isprintable() for c in name)
         ):
             raise ValueError("Use a relative path without '..' or control characters.")
+        if path.is_relative_to("/var/lib/jarvis-whatsapp"):
+            raise ValueError("WhatsApp data is excluded.")
         if path.is_relative_to(Path.home() / ".config/jarvis/coros"):
             raise ValueError("COROS credentials are excluded.")
         if path.is_symlink() or path.resolve() != path:

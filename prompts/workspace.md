@@ -8,6 +8,11 @@ For a complete rewrite use workspace_replace(path, new_text) with the full file 
 If asked to apply the single fenced code block you just gave, use workspace_replace(path)
 without new_text. This copies it verbatim without regenerating it. Never use a small
 anchor to insert a whole file. When proposing complete code, use one fenced block.
+When showing a whole replacement for an existing file, put a line exactly like
+Replacement file: `src/main.rs`
+immediately before the single fenced block. Use the actual relative path when known.
+If unknown, label it "Complete replacement" instead. Omit this label for snippets,
+examples, commands, patches and new files. The chat UI supplies the /replace reminder.
 For small edits use workspace_edit(path, new_text, old_text) with a unique exact match.
 For creation only use workspace_edit(path, new_text, create=true) on an unused path.
 No line numbers or outer Markdown fences in new_text. No delete, shell or bulk tools.

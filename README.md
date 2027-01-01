@@ -43,21 +43,38 @@ Each turn starts on Fast unless you use --smart. Fast can request escalation aft
 
 Text is the default. Rich renders Markdown. In chat use /clear to clear conversational context, /exit or Ctrl+D to finish. Completed turns still enter the journal on exit. Use -o audio for the existing llama-tts and pw-play path. With -v Jarvis enables thinking and prints Ollama's optional thinking stream, tool names and model choices to stderr. This changes latency. -vv adds diagnostic counts. Keep verbose logs private. The HTTP response and saved dialogue omit the separate thinking field.
 
-## File changes from the terminal
+## CodeDiff and file changes
+
+Install the dedicated reviewer as your usual user. It runs in this terminal and does
+not change your main Neovim configuration. Use Neovim 0.11 or newer on Linux.
+
+```bash
+cd ~/.local/share/jarvis
+sudo pacman -S --needed neovim gcc curl
+bash scripts/install-codediff.sh
+```
+
+The installer verifies the pinned [CodeDiff 4.2.2](https://github.com/esmuellert/codediff.nvim/tree/v4.2.2)
+archive and builds its native library locally under
+`~/.local/share/jarvis-plugins/codediff.nvim`. Override with an absolute
+`JARVIS_CODEDIFF` path to an existing compatible installation including its library.
+Review never downloads a plugin. If setup fails the change is cancelled.
 
 Start `jarvis -c` in the project directory. Ask for a complete replacement in one fenced
 code block. If the last answer contains exactly one complete top-level block, type
 `/replace src/main.rs` at the chat prompt. Paths are relative to the starting directory.
+The chat reminder includes the target when Jarvis labels a recognised file.
 The command reads the target and previews the block directly, without another model call.
 It refuses ambiguous, unclosed or diff blocks. Check for omissions and placeholders.
 
 You can also ask in plain language. The model can request a whole-file replacement,
 one exact text substitution or a new file. All three share the same Python approval step.
 
-- Install Neovim (`nvim` on PATH). Review opens in the same Linux terminal with the
-  current file on the left and the proposal on the right. Use `]c` and `[c` to move
-  between changes. Press `gt` to switch to the full Git-style unified diff and back.
-  Both views include your existing uncommitted work as the baseline.
+- The current file is on the left and the proposal on the right. Use `]c` and `[c`
+  to move between changes. Press `t` in CodeDiff for inline view and `gt` for the
+  full Git-style unified diff and back. Terminals below 125 columns start on the
+  unified diff. Check this view for end-of-file newline changes. The baseline
+  includes your existing uncommitted work.
 - Press `q` to return to Jarvis or `Q` to reject immediately. Closing the viewer alone
   never approves a change. Review uses clean, read-only Neovim buffers backed by
   anonymous Linux memory files via `/proc/self/fd`. No personal plugins or modelines
@@ -76,6 +93,81 @@ Assist workers have no workspace. The dispatcher rejects workspace calls even if
 requests them. Source inspection remains read-only. This protects workspace edits at the
 tool boundary. Jarvis still maintains its own shared memory and COROS credentials.
 Check separately what your Home Assistant scripts and automations can do on the host.
+
+## Optional private WhatsApp inbox
+
+This uses an [unofficial Whatsmeow linked device](https://github.com/tulir/whatsmeow).
+WhatsApp can restrict unofficial clients. Linking gives the receiver a normal device
+session with wider capabilities than the reader. Only pair an account you are
+authorised to process locally. Do not share the pairing QR, credentials or database.
+
+### First installation on Arch
+
+Run from your regular CLI account. The installer uses sudo for system setup. Use a
+local filesystem with POSIX ACL support. Building requires Go 1.26+ and CGO.
+
+```bash
+cd ~/.local/share/jarvis
+sudo pacman -S --needed go gcc qrencode acl
+bash scripts/install-whatsapp.sh
+sudo -u jarvis-wa /usr/local/libexec/jarvis-whatsapp pair
+```
+
+On the iPhone, open WhatsApp → Settings → Linked Devices → Link a Device and scan
+the QR privately. Clear your terminal scrollback afterwards. Once paired, run
+
+```bash
+sudo systemctl enable --now jarvis-whatsapp.service
+systemctl status jarvis-whatsapp.service
+sudo journalctl -u jarvis-whatsapp.service -n 25 --no-pager
+```
+
+Have someone send a harmless test message after the receiver connects, then try
+
+```bash
+jarvis --whatsapp
+jarvis --whatsapp "What did Ella send me today?"
+jarvis --whatsapp --smart "Which requests in the wedding group need a reply?"
+jarvis --whatsapp -c
+```
+
+The default question covers 24 hours. Use `/clear` to clear follow-up context or
+`/exit` to leave chat. Sender matching uses the available contact or display name,
+which can change or be spoofed. Check identities in WhatsApp before acting.
+
+### Scope and storage
+
+- The system service runs as `jarvis-wa` and receives new direct and group messages.
+  It stores incoming text, media captions, document names and some media type labels.
+  It skips history downloads, outbound messages, statuses, identified disappearing
+  and view-once content. It does not download media or transcribe voice notes.
+  Coverage can be incomplete during outages. Edits and revocations update the local
+  copy when the corresponding protocol event arrives. No unread count is inferred.
+- The receiver has no network listener or action endpoint. Its application code never
+  sends chats, reacts, marks messages read or modifies remote conversations. The
+  library still handles protocol acknowledgements and linked-device synchronisation.
+  The receiver queries group names. Contact and group labels are best effort.
+- The device database under `/var/lib/jarvis-whatsapp/private` belongs to the service
+  account. The installing user receives read access to `inbox/messages.db` only.
+  SQLite data is plaintext. The receiver prunes message rows older than 30 days
+  while running. Group names, credentials and backups have separate lifetimes.
+- `--whatsapp` is a separate CLI mode with only `whatsapp_search`, using SQLite
+  read-only mode and query-only enforcement. It sends selected text and your question
+  to local Ollama at 127.0.0.1:11434 using Jarvis-Fast or Jarvis-Smart. Keep these
+  models local. No web, Home Assistant, file tools, shared memory, TTS or saved chat
+  history are connected. Messages cannot call actions. CLI scrollback and local
+  server logs may still contain private data. Other processes running as your CLI
+  account have the same OS read access. The Assist registry has no WhatsApp tool.
+
+### Maintenance
+
+After a receiver code update, rerun `bash scripts/install-whatsapp.sh` and
+`sudo systemctl restart jarvis-whatsapp.service`. Pair once per account. To stop
+collection, run `sudo systemctl disable --now jarvis-whatsapp.service` and unlink
+the device on the phone. Stopping the service leaves the local database on disk.
+Avoid switching accounts on an existing inbox. A logout or permanent connection
+failure stops automatic retries until you check the linked device and restart.
+For offline tests run `(cd whatsapp && go test ./...)`.
 
 ## Shared memory
 
